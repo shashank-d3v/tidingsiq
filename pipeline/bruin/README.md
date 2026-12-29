@@ -84,7 +84,7 @@ Containment guardrails:
 - downloaded files must resolve to the expected host and `*.gkg.csv.zip` filename pattern
 - ZIPs must open successfully, contain a readable first member, and produce the expected 27-column GKG 2.1 row shape
 - malformed-row ratio and downloaded archives with zero accepted rows fail closed
-- a low accepted-row count is evaluated only for complete live windows; the third consecutive complete low-volume window fails through the Gold operational check
+- only complete scheduled source slots qualify for the volume streak. The third consecutive unexpected low fails the Gold operational check. See the [policy and audit](../../docs/history/gdelt_volume_20261226.md)
 
 Current validated mappings:
 
@@ -149,7 +149,7 @@ Current implementation notes:
 - Gold partitions on `serving_date = DATE(COALESCE(published_at, ingested_at))` and clusters by `source_name`.
 - Bronze repeats containment, archive-completeness, backfill, baseline, and low-volume stats on landed rows so downstream operational metrics can distinguish source availability from content quality.
 - Bronze raises the CSV parser field-size limit to `16MiB` by default through `GDELT_CSV_FIELD_SIZE_LIMIT`; unrecoverable CSV parser errors are wrapped with the source file URL and effective limit.
-- Bronze still hard-fails empty downloads, zero accepted rows, and high malformed-row ratios. A single low accepted-row window now logs a warning by default because GDELT volume varies materially across windows. Set `GDELT_LOW_ACCEPTED_ROW_ACTION=fail` to restore the earlier hard-fail behavior for row-count drops.
+- Bronze still hard-fails empty downloads, zero accepted rows, and high malformed-row ratios. A single low accepted-row window now logs a warning by default because GDELT volume varies materially across windows. Set `GDELT_LOW_ACCEPTED_ROW_ACTION=fail` to restore the earlier hard-fail behavior for scheduled row-count drops, including seasonal exceptions.
 - `gold.pipeline_run_metrics` is an append-history operational table for warehouse row counts, duplicate-rate visibility, score distribution monitoring, and Bronze containment visibility.
 - If `gold.pipeline_run_metrics` is ever dropped during a schema reset, recreate the empty partitioned table before rerunning the asset; the append materialization does not bootstrap a missing destination table.
 
@@ -164,7 +164,7 @@ Representative validation should confirm:
 - URL validation logs blocked targets with an explicit reason, preserves strict timeout and redirect caps, and treats remote disconnects as unavailable results without retries
 - corrupt ZIPs and unreadable ZIP members fail closed; bad row widths and malformed timestamps are counted as malformed rows and remain governed by the malformed-ratio threshold
 - elevated malformed-row ratios fail the Bronze run and surface through the existing pipeline failure alert path
-- complete low-volume windows emit warnings and advance the adaptive streak; partial/backfill windows are ignored, while `GDELT_LOW_ACCEPTED_ROW_ACTION=fail` remains an emergency immediate-fail override
+- distinct scheduled windows classified low advance the adaptive streak. Manual, partial and backfill windows are excluded. `GDELT_LOW_ACCEPTED_ROW_ACTION=fail` remains an emergency immediate-fail override
 - Silver produces deterministic canonical rows
 - Gold exposes `is_positive_feed_eligible = true` as the default app-facing feed
 - the `dlt`-backed Gold Python load path can materialize into `gold_staging` and merge into `gold`

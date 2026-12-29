@@ -87,6 +87,16 @@ resource "google_cloud_run_v2_job" "pipeline" {
         }
 
         env {
+          name  = "GDELT_SCHEDULER_IDENTITY"
+          value = google_service_account.scheduler[0].email
+        }
+
+        env {
+          name  = "GDELT_JOB_REGION"
+          value = local.automation_region
+        }
+
+        env {
           name  = "GDELT_MAX_FILES"
           value = tostring(var.pipeline_gdelt_max_files)
         }
@@ -124,6 +134,16 @@ resource "google_cloud_run_v2_job" "pipeline" {
   depends_on = [
     google_artifact_registry_repository_iam_member.cloud_run_service_agent_reader,
   ]
+}
+
+# Read the execution creator, without permission to change or invoke jobs.
+resource "google_cloud_run_v2_job_iam_member" "pipeline_execution_viewer" {
+  count    = var.enable_pipeline_automation ? 1 : 0
+  project  = var.project_id
+  location = local.automation_region
+  name     = google_cloud_run_v2_job.pipeline[0].name
+  role     = "roles/run.viewer"
+  member   = "serviceAccount:${google_service_account.pipeline.email}"
 }
 
 resource "google_cloud_run_v2_job_iam_member" "scheduler_invoker" {
@@ -169,5 +189,6 @@ resource "google_cloud_scheduler_job" "pipeline" {
 
   depends_on = [
     google_cloud_run_v2_job_iam_member.scheduler_invoker,
+    google_cloud_run_v2_job_iam_member.pipeline_execution_viewer,
   ]
 }

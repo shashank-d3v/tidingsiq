@@ -6,6 +6,9 @@ statement. Use the [maintained guides](../README.md) for today's procedure.
 
 | Record | Why retained |
 |---|---|
+| [December 29 review corrections](review_20261229.md) | Four review fixes, parity tests, archive reconciliation and deployment evidence |
+| [December 26 GDELT monitoring](gdelt_volume_20261226.md) | Source comparison, seasonality, run attribution, rollout and validation |
+| [December 26 retention recovery](incident_20261226.md) | Bounded pruning, archive reconciliation, rollout and end-to-end evidence |
 | [September 28 incident](incident_20260928.md) | Billing/source-window investigation, archival verification, remediation and rollback evidence |
 | [September 29 payload measurement](static_dashboard_payload_report_20260929.md) | Original compression study and alternatives behind the static design |
 | [September 30 deployment](static_dashboard_deployment_20260930.md) | Permission scope, initial canary, artifact isolation, image/revision evidence |

@@ -280,7 +280,7 @@ variable "bronze_archive_delete_after_export" {
 }
 
 variable "bronze_archive_max_delete_rows" {
-  description = "Maximum eligible row count allowed before the Bronze archive job aborts the delete phase."
+  description = "Maximum verified rows to prune per execution. Remaining rows carry over."
   type        = number
   default     = 20000
 
@@ -292,6 +292,12 @@ variable "bronze_archive_max_delete_rows" {
 
 variable "notification_email_recipient" {
   description = "Email address that should receive pipeline failure alerts and daily summary notifications."
+  type        = string
+  default     = ""
+}
+
+variable "reporting_container_image" {
+  description = "Optional immutable reporting image. Defaults to the pipeline image."
   type        = string
   default     = ""
 }

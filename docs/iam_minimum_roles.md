@@ -14,9 +14,11 @@ outputs/live resources. Do not grant broad roles simply to make a deployment pas
 
 | Identity | Scope | Provisioned role | Purpose |
 |---|---|---|---|
+| Pipeline | Own Cloud Run job | `roles/run.viewer` | Read execution creator to distinguish manual and scheduled runs |
 | Pipeline | Project | `roles/bigquery.jobUser` | Submit warehouse jobs |
 | Pipeline | `bronze`, `bronze_staging`, `silver`, `gold`, `gold_staging` | `roles/bigquery.dataEditor` | Ingest, merge, transform and write metrics |
 | Reporting | Project | `roles/bigquery.jobUser` | Submit report queries |
+| Reporting | Archive bucket, conditional | `roles/storage.objectViewer` | Read only `automated/health.json` when retention runs |
 | Reporting | `gold` | `roles/bigquery.dataViewer` | Read summaries and run metrics |
 | Static publisher | Project | `roles/bigquery.jobUser` | Submit bounded export queries |
 | Static publisher | `gold` | `roles/bigquery.dataViewer` | Read eligible feed and freshness metrics |
@@ -57,8 +59,10 @@ The scheduled worker is `archive_bronze_incremental.py`. It verifies full rows i
 immutable Parquet batches before advancing a checkpoint. The bucket role also
 supports creating/removing a generation-conditional lock and updating checkpoint
 metadata. The legacy worker's overwrite-by-cutoff behavior is not the scheduled
-archive contract. Pipeline/reporting/frontend identities do not need archive-bucket
-access from the current role design.
+archive contract. Pipeline and frontend identities need no archive access.
+The reporting grant matches the exact health object resource name. It gives no
+bucket listing or Parquet access. Disable the grant and environment variable
+together when disabling retention.
 
 ## Validation After IAM Changes
 

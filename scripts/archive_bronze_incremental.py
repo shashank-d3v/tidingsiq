@@ -1,4 +1,4 @@
-"""Checkpointed, export-only Bronze archival. Source rows remain available to Silver.
+"""Checkpointed Bronze archival with optional verified, bounded retention.
 
 The ingestion contract assigns a fresh ingested_at to every replacement/backfill.
 Only ingestions older than the retention delay are checkpointed. A GCS generation
@@ -127,8 +127,96 @@ def run(project, prefix, retention_days=45, dry_run=False):
             store.unlock(lock)
 
 
+def committed_uris(store, checkpoint, oldest, newest):
+    """Walk only committed, contiguous windows. Never glob orphan batches."""
+    current = checkpoint
+    end = datetime.fromisoformat(checkpoint["cutoff_timestamp"])
+    uris = []
+    while end > oldest:
+        batch = current["batch_id"]
+        if not re.fullmatch("[0-9a-f]{32}", batch):
+            raise ValueError("Invalid archive batch ID")
+        uri = f"gs://{store.bucket}/{store.prefix}/batches/{batch}/*.parquet"
+        start = datetime.fromisoformat(current["previous_cutoff_timestamp"])
+        if (start >= end or datetime.fromisoformat(current["cutoff_timestamp"]) != end
+                or current["archive_uri"] != uri
+                or current["candidate_row_count"] != current["exported_row_count"]
+                or current["status"] != ("exported" if current["exported_row_count"] else "noop")):
+            raise RuntimeError(f"Inconsistent archive manifest {batch}")
+        if start <= newest and current["exported_row_count"]:
+            uris.append(uri)
+        end = start
+        if end > oldest:
+            path = current.get("previous_manifest") or ""
+            if not re.fullmatch(r"manifests/[0-9a-f]{32}\.json", path):
+                raise RuntimeError("Missing predecessor or bootstrap data requires separate review")
+            current = store.read(path)
+            if not current or path != f"manifests/{current['batch_id']}.json":
+                raise RuntimeError(f"Broken archive chain at {path}")
+    if not uris:
+        raise RuntimeError("No committed Parquet for retention candidates")
+    return uris
+
+
+def prune_batch(client, store, checkpoint, source, cutoff, cap):
+    # Keep equal keys together. Aborting on a single oversized key is safer
+    # than silently deleting rows outside the validated selection.
+    predicate = (f"ingested_at < TIMESTAMP('{cutoff.isoformat()}') AND "
+                 f"COALESCE(published_at, ingested_at) < TIMESTAMP('{cutoff.isoformat()}')")
+    keys = f"""
+        SELECT ingested_at, source_record_id, COUNT(*) AS copies,
+               SUM(COUNT(*)) OVER (ORDER BY ingested_at, source_record_id) AS running
+        FROM `{source}` WHERE {predicate} GROUP BY 1, 2"""
+    config = bigquery.QueryJobConfig(maximum_bytes_billed=20_000_000_000,
+                                    labels={"component": "bronze_retention"})
+    plan = next(iter(client.query(f"""
+        SELECT COALESCE(SUM(copies),0) AS total,
+               COALESCE(MAX(IF(running <= {cap}, running, NULL)),0) AS selected,
+               MIN(ingested_at) AS oldest, MAX(IF(running <= {cap}, ingested_at, NULL)) AS newest
+        FROM ({keys})""", job_config=config).result()))
+    total, selected = plan["total"], plan["selected"]
+    result = dict(candidate_row_count=total, deleted_row_count=selected,
+                  remaining_row_count=total-selected, cutoff_timestamp=cutoff.isoformat())
+    if not total:
+        return result
+    if not 0 < selected <= cap:
+        raise RuntimeError("Oldest retention key exceeds the per-execution cap")
+    external = bigquery.ExternalConfig("PARQUET")
+    external.source_uris = committed_uris(store, checkpoint, plan["oldest"], plan["newest"])
+    config.table_definitions = {"archived": external}
+    # Resolve the selection again under snapshot isolation. Compare full
+    # rows including duplicate counts, even on a partial archive window.
+    job = client.query(f"""
+        BEGIN TRANSACTION;
+        CREATE TEMP TABLE picked AS
+          SELECT ingested_at, source_record_id FROM ({keys}) WHERE running <= {cap};
+        CREATE TEMP TABLE victims AS
+          SELECT t.* FROM `{source}` t JOIN picked USING (ingested_at, source_record_id)
+          WHERE {predicate};
+        ASSERT (SELECT COUNT(*) FROM victims) = {selected} AND {selected} <= {cap}
+          AS 'Retention selection changed';
+        ASSERT NOT EXISTS (
+          WITH expected AS (SELECT TO_JSON_STRING(t) v, COUNT(*) n FROM victims t GROUP BY 1),
+          actual AS (SELECT TO_JSON_STRING(t) v, COUNT(*) n FROM archived t
+                     JOIN picked USING (ingested_at, source_record_id) GROUP BY 1)
+          SELECT 1 FROM expected e FULL OUTER JOIN actual a USING (v)
+          WHERE e.n IS DISTINCT FROM a.n
+        ) AS 'Committed Parquet mismatch';
+        DELETE FROM `{source}` WHERE {predicate}
+          AND STRUCT(ingested_at, source_record_id) IN
+             (SELECT AS STRUCT ingested_at, source_record_id FROM picked);
+        ASSERT @@row_count = {selected} AS 'Unexpected deletion count';
+        ASSERT (SELECT COUNT(*) FROM `{source}` WHERE {predicate}) = {total-selected}
+          AS 'Retention backlog changed';
+        COMMIT TRANSACTION;
+    """, job_config=config)
+    job.result()
+    result["transaction_job_id"] = job.job_id
+    return result
+
+
 def prune_archived(project, prefix, retention_days=90, max_delete_rows=20000):
-    """Remove only checkpoint-covered rows outside the complete Silver horizon."""
+    """Remove one verified batch outside both serving horizons."""
     if retention_days < 90 or max_delete_rows < 1:
         raise ValueError("Hot retention must be at least 90 days and deletion cap positive")
     store = ObjectStore(prefix)
@@ -137,23 +225,9 @@ def prune_archived(project, prefix, retention_days=90, max_delete_rows=20000):
         checkpoint = store.read("checkpoint.json")
         if not checkpoint:
             raise RuntimeError("Cannot prune without a verified archive checkpoint")
-        archived_through, cutoff = bounds(checkpoint, datetime.now(timezone.utc), retention_days)
-        cutoff = min(archived_through, cutoff)
-        source = f"{project}.bronze.gdelt_news_raw"
-        predicate = (f"ingested_at < TIMESTAMP('{cutoff.isoformat()}') AND "
-                     f"COALESCE(published_at, ingested_at) < TIMESTAMP('{cutoff.isoformat()}')")
-        client = bigquery.Client(project=project)
-        config = bigquery.QueryJobConfig(maximum_bytes_billed=20_000_000_000,
-                                        labels={"component": "bronze_retention"})
-        count = next(iter(client.query(f"SELECT COUNT(*) n FROM `{source}` WHERE {predicate}", job_config=config).result()))["n"]
-        if count > max_delete_rows:
-            raise RuntimeError(f"Prune backlog {count} exceeds deletion cap {max_delete_rows}")
-        if count:
-            client.query(f"""BEGIN TRANSACTION;
-                ASSERT (SELECT COUNT(*) FROM `{source}` WHERE {predicate}) <= {max_delete_rows} AS 'Prune cap exceeded';
-                DELETE FROM `{source}` WHERE {predicate};
-                COMMIT TRANSACTION;""", job_config=config).result()
-        print(f"BRONZE_RETENTION_SUMMARY status=success candidate_row_count={count} cutoff_timestamp={cutoff.isoformat()}")
+        cutoff = min(bounds(checkpoint, datetime.now(timezone.utc), retention_days))
+        return prune_batch(bigquery.Client(project=project), store, checkpoint,
+                           f"{project}.bronze.gdelt_news_raw", cutoff, max_delete_rows)
     finally:
         store.unlock(lock)
 
@@ -167,14 +241,35 @@ def main():
     parser.add_argument("--prune-after-days", type=int)
     parser.add_argument("--max-delete-rows", type=int, default=20000)
     args = parser.parse_args()
+    pruning = args.prune_after_days is not None and not args.dry_run
+    phase = "export"
+    health = {"status": "failed"}
     try:
         summary = run(args.project_id, args.archive_uri_prefix, args.retention_days, args.dry_run)
-        if args.prune_after_days is not None and not args.dry_run:
-            prune_archived(args.project_id, args.archive_uri_prefix, args.prune_after_days, args.max_delete_rows)
+        print(f"BRONZE_EXPORT_SUMMARY status={summary['status']} rows={summary.get('exported_row_count', 0)}")
+        if pruning:
+            phase = "retention"
+            retention = prune_archived(args.project_id, args.archive_uri_prefix,
+                                       args.prune_after_days, args.max_delete_rows)
+            print("BRONZE_RETENTION_SUMMARY status=success " +
+                  " ".join(f"{k}={v}" for k, v in retention.items()))
+            remaining = retention["remaining_row_count"]
+            summary.update(delete_after_export=True, backlog_detected=remaining > 0, retention=retention)
+            health = {"status": "backlog" if remaining else "healthy", "remaining": remaining}
     except Exception as exc:
-        print(f"BRONZE_ARCHIVE_SUMMARY status=failed error={type(exc).__name__}:{exc}")
+        if phase == "retention":
+            print("BRONZE_RETENTION_SUMMARY status=failed")
+        print(f"BRONZE_ARCHIVE_SUMMARY status=failed phase={phase} error={type(exc).__name__}:{exc}")
         return 1
-    print("BRONZE_ARCHIVE_SUMMARY " + " ".join(f"{key}={value}" for key, value in summary.items()))
+    finally:
+        if pruning:
+            health["checked_at"] = datetime.now(timezone.utc).isoformat()
+            try:
+                ObjectStore(args.archive_uri_prefix).write("health.json", health)
+            except Exception:
+                print("BRONZE_ARCHIVE_SUMMARY status=failed phase=health")
+                raise
+    print("BRONZE_ARCHIVE_SUMMARY " + " ".join(f"{k}={v}" for k, v in summary.items() if k != "retention"))
     print(json.dumps(summary, sort_keys=True))
     return 0
 

@@ -152,7 +152,12 @@ DEFAULT_MAX_MALFORMED_RATIO = 0.05
 DEFAULT_MIN_ACCEPTED_ROW_RATIO = 0.50
 DEFAULT_LOW_ACCEPTED_ROW_ACTION = "warn"
 DEFAULT_BASELINE_RUNS = 5
-DEFAULT_BRONZE_TABLE = "bronze.gdelt_news_raw"
+# Raw GKG counts in the same UTC slot one week apart, documented in the
+# December volume audit. Expand only with independently verified source data.
+HOLIDAY_REFERENCE = {
+    ("12-24 22:15", 4): ("christmas_eve_v1", 3737, 6556),
+    ("12-25 22:15", 4): ("christmas_v1", 2349, 6474),
+}
 GDELT_LASTUPDATE_URL = "https://data.gdeltproject.org/gdeltv2/lastupdate.txt"
 TITLE_PATTERN = re.compile(r"<PAGE_TITLE>(.*?)</PAGE_TITLE>", re.DOTALL)
 LANGUAGE_PATTERN = re.compile(r"srclc:([a-zA-Z_-]{2,8})(?:;|$)")
@@ -234,6 +239,8 @@ class RunGuardrailResult:
     low_volume: bool | None = None
     baseline_average_accepted_row_count: float | None = None
     low_volume_threshold: float | None = None
+    status: str = "not_evaluated"
+    basis: str = "none"
 
 
 class GdeltArchiveUnavailable(RuntimeError):
@@ -248,6 +255,7 @@ def materialize(**kwargs: Any) -> pd.DataFrame:
     if not batch_times:
         return _empty_dataframe()
 
+    origin = _run_origin(window)
     ingestion_id = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}_{uuid.uuid4().hex[:8]}"
     ingested_at = datetime.now(timezone.utc)
     actual_window_start = batch_times[0]
@@ -295,9 +303,13 @@ def materialize(**kwargs: Any) -> pd.DataFrame:
             accepted_rows=accepted_rows,
             total_rows_seen=total_rows_seen,
             malformed_rows=malformed_rows,
-            evaluate_low_volume=is_complete and not window.is_backfill,
+            evaluate_low_volume=is_complete and origin == "scheduled",
+            window_start=actual_window_start,
+            files=expected_file_count,
         )
 
+    if total_rows_seen != accepted_rows + malformed_rows or len(rows) != accepted_rows:
+        raise RuntimeError("GDELT source and parser totals disagree")
     low_volume = guardrail_result.low_volume
     # Persist source-fetch outcomes even when there are no article rows to load.
     # This describes downloads, not the subsequent Bruin/dlt warehouse commit.
@@ -314,7 +326,18 @@ def materialize(**kwargs: Any) -> pd.DataFrame:
         "is_complete": is_complete,
         "is_backfill": window.is_backfill,
         "low_volume": low_volume,
+        "run_origin": origin,
+        "execution_name": os.getenv("CLOUD_RUN_EXECUTION"),
+        "volume_status": guardrail_result.status,
+        "volume_basis": guardrail_result.basis,
+        "volume_average": guardrail_result.baseline_average_accepted_row_count,
+        "volume_threshold": guardrail_result.low_volume_threshold,
     })
+    print(f"GDELT_VOLUME ingestion_id={ingestion_id} origin={origin} "
+          f"status={guardrail_result.status} basis={guardrail_result.basis} "
+          f"source_rows={total_rows_seen} accepted={accepted_rows} "
+          f"average={guardrail_result.baseline_average_accepted_row_count} "
+          f"threshold={guardrail_result.low_volume_threshold}")
     _emit_ingestion_summary(
         ingestion_id=ingestion_id,
         window=window,
@@ -424,10 +447,17 @@ SOURCE_ATTEMPT_FIELDS = (
     ("is_complete", "BOOLEAN"),
     ("is_backfill", "BOOLEAN"),
     ("low_volume", "BOOLEAN"),
+    ("run_origin", "STRING"),
+    ("execution_name", "STRING"),
+    ("volume_status", "STRING"),
+    ("volume_basis", "STRING"),
+    ("volume_average", "FLOAT"),
+    ("volume_threshold", "FLOAT"),
 )
 
 
-def _persist_source_attempt(attempt: dict[str, Any]) -> None:
+def _ensure_attempt_ledger():
+    """Bootstrap the partitioned ledger for both scheduled reads and direct appends."""
     imported_bigquery = _import_bigquery()
     project_id = _resolve_project_id()
     if imported_bigquery is None or not project_id:
@@ -438,6 +468,11 @@ def _persist_source_attempt(attempt: dict[str, Any]) -> None:
     table = imported_bigquery.Table(table_id, schema=schema)
     table.time_partitioning = imported_bigquery.TimePartitioning(field="latest_ingested_at")
     client.create_table(table, exists_ok=True)
+    return imported_bigquery, client, table_id, schema
+
+
+def _persist_source_attempt(attempt: dict[str, Any]) -> None:
+    imported_bigquery, client, table_id, schema = _ensure_attempt_ledger()
     # A deterministic load job prevents an ambiguous API retry from appending
     # the same attempt twice. Wait for visibility before returning to Bruin.
     client.load_table_from_json(
@@ -1005,6 +1040,8 @@ def _read_batch_archive(
                 f"GDELT {ZIP_READ_FAILURE_REASON} for {source_url}: ZIP contained no members."
             )
 
+        if len(member_names) != 1:
+            raise RuntimeError("Unexpected GKG ZIP layout: refusing to skip additional members")
         member_name = member_names[0]
         if not member_name:
             raise RuntimeError(
@@ -1151,6 +1188,8 @@ def _enforce_run_guardrails(
     total_rows_seen: int,
     malformed_rows: int,
     evaluate_low_volume: bool = True,
+    window_start: datetime | None = None,
+    files: int = DEFAULT_MAX_FILES,
 ) -> RunGuardrailResult:
     if total_rows_seen == 0:
         raise RuntimeError("GDELT validation failed: downloaded file contained zero rows.")
@@ -1171,35 +1210,14 @@ def _enforce_run_guardrails(
     if not evaluate_low_volume:
         return RunGuardrailResult()
 
-    recent_counts = _fetch_recent_accepted_row_counts()
-    baseline_runs = int(os.getenv("GDELT_BASELINE_RUNS", str(DEFAULT_BASELINE_RUNS)))
-    if len(recent_counts) < baseline_runs:
-        return RunGuardrailResult(low_volume=False)
-
-    average_recent_count = sum(recent_counts) / len(recent_counts)
-    min_accepted_ratio = float(
-        os.environ.get("GDELT_MIN_ACCEPTED_ROW_RATIO", str(DEFAULT_MIN_ACCEPTED_ROW_RATIO))
-    )
-    minimum_allowed_rows = average_recent_count * min_accepted_ratio
-    low_volume = accepted_rows < minimum_allowed_rows
-
-    if low_volume:
-        message = (
-            f"GDELT validation warning: accepted row count {accepted_rows} fell below "
-            f"{min_accepted_ratio:.0%} of recent average {average_recent_count:.1f}."
-        )
-        action = os.environ.get(
-            "GDELT_LOW_ACCEPTED_ROW_ACTION",
-            DEFAULT_LOW_ACCEPTED_ROW_ACTION,
-        ).strip().lower()
-        if action == "fail":
-            raise RuntimeError(message.replace("warning", "failed"))
-        print(message)
-    return RunGuardrailResult(
-        low_volume=low_volume,
-        baseline_average_accepted_row_count=average_recent_count,
-        low_volume_threshold=minimum_allowed_rows,
-    )
+    start = window_start or datetime.now(timezone.utc)
+    size = int(os.getenv("GDELT_BASELINE_RUNS", str(DEFAULT_BASELINE_RUNS)))
+    if size < 1:
+        raise ValueError("GDELT_BASELINE_RUNS must be positive")
+    basis, counts = _fetch_recent_accepted_row_counts(start, files, size)
+    strict = os.getenv("GDELT_LOW_ACCEPTED_ROW_ACTION", DEFAULT_LOW_ACCEPTED_ROW_ACTION)
+    return _evaluate_volume(accepted_rows, malformed_rows, start, files, basis,
+                            counts if len(counts) >= size else [], strict=strict.strip().lower() == "fail")
 
 
 def _calculate_ratio(numerator: int, denominator: int) -> float:
@@ -1208,67 +1226,106 @@ def _calculate_ratio(numerator: int, denominator: int) -> float:
     return numerator / denominator
 
 
-def _fetch_recent_accepted_row_counts() -> list[int]:
-    imported_bigquery = _import_bigquery()
-    project_id = _resolve_project_id()
-    if imported_bigquery is None or not project_id:
-        return []
+def _run_origin(window):
+    if window.is_backfill:
+        return "backfill"
+    if window.selection_mode == "explicit" or _explicit_interval_requested():
+        return "manual"
+    execution = os.getenv("CLOUD_RUN_EXECUTION")
+    scheduler = os.getenv("GDELT_SCHEDULER_IDENTITY")
+    if not execution and not scheduler:
+        return "manual"
+    if not execution or not scheduler:
+        raise RuntimeError("Cannot establish GDELT execution origin")
 
-    bronze_table_fqn = _table_fqn(
-        project_id,
-        os.getenv("TIDINGSIQ_BRONZE_TABLE", DEFAULT_BRONZE_TABLE),
-    )
-    history_runs = int(os.getenv("GDELT_BASELINE_RUNS", str(DEFAULT_BASELINE_RUNS)))
-    expected_files = int(os.getenv("GDELT_MAX_FILES", str(DEFAULT_MAX_FILES)))
+    import google.auth
+    from google.auth.transport.requests import AuthorizedSession
 
-    sql = f"""
-with recent_runs as (
-  select
-    ingestion_id,
-    count(*) as accepted_row_count,
-    max(ingested_at) as latest_ingested_at,
-    coalesce(
-      logical_or(bronze_run_is_complete),
-      max(bronze_run_downloaded_file_count) >= @expected_files
-    ) as is_complete,
-    coalesce(logical_or(bronze_run_is_backfill), false) as is_backfill
-  from `{bronze_table_fqn}`
-  group by ingestion_id
-)
-select accepted_row_count
-from recent_runs
-where is_complete and not is_backfill
-order by latest_ingested_at desc, ingestion_id desc
-limit @history_runs
-"""
-    try:
-        client = imported_bigquery.Client(project=project_id)
-        rows = client.query(
-            sql,
-            job_config=imported_bigquery.QueryJobConfig(
-                query_parameters=[
-                    imported_bigquery.ScalarQueryParameter(
-                        "history_runs",
-                        "INT64",
-                        history_runs,
-                    ),
-                    imported_bigquery.ScalarQueryParameter(
-                        "expected_files",
-                        "INT64",
-                        expected_files,
-                    ),
-                ]
-            ),
-        ).result()
-    except Exception:
-        return []
+    job = os.environ["CLOUD_RUN_JOB"]
+    region = os.environ["GDELT_JOB_REGION"]
+    name = f"projects/{_resolve_project_id()}/locations/{region}/jobs/{job}/executions/{execution}"
+    credentials, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+    with AuthorizedSession(credentials) as session:
+        response = session.get(f"https://run.googleapis.com/v2/{name}", timeout=30)
+        response.raise_for_status()
+        creator = response.json().get("creator")
+    if not creator:
+        raise RuntimeError("Cloud Run execution creator unavailable")
+    return "scheduled" if creator == scheduler else "manual"
 
-    counts: list[int] = []
-    for row in rows:
-        accepted_row_count = row["accepted_row_count"]
-        if accepted_row_count is not None:
-            counts.append(int(accepted_row_count))
-    return counts
+
+def _history_cutoff(start):
+    return start - timedelta(days=120)
+
+
+def _select_history(history, start, files, size):
+    """Newest distinct scheduled slots first. Only prior windows are eligible."""
+    slots = {}
+    cutoff = _history_cutoff(start)
+    for row in history:
+        prior = row["source_window_start"]
+        if (row["latest_ingested_at"] < cutoff
+                or row["run_origin"] != "scheduled" or not row["is_complete"] or row["is_backfill"]
+                or row["expected_file_count"] != files or row["downloaded_file_count"] != files
+                or prior >= start or row["accepted_row_count"] <= 0
+                or row["source_window_end"] - prior != timedelta(minutes=15 * (files - 1))):
+            continue
+        slots.setdefault(prior, row["accepted_row_count"])
+    ordered = sorted(slots, reverse=True)
+    same_time = [t for t in ordered if t.time() == start.time()]
+    weekly = [t for t in same_time if t.weekday() == start.weekday()]
+    for basis, candidates in (("weekday_slot", weekly), ("slot", same_time), ("recent", ordered)):
+        if len(candidates) >= size:
+            return basis, [slots[t] for t in candidates[:size]]
+    return "warming_up", []
+
+
+def _fetch_recent_accepted_row_counts(start, files, size):
+    bq, client, table_id, _ = _ensure_attempt_ledger()
+    # The attempt ledger is independent of later article replacements and retention.
+    rows = client.query(f"""
+        SELECT latest_ingested_at, source_window_start, source_window_end, accepted_row_count,
+               is_complete, is_backfill, expected_file_count, downloaded_file_count, run_origin
+        FROM `{table_id}`
+        WHERE latest_ingested_at >= @cutoff
+          AND source_window_start < @start AND run_origin = 'scheduled'
+        ORDER BY latest_ingested_at DESC, ingestion_id DESC
+    """, job_config=bq.QueryJobConfig(
+        maximum_bytes_billed=100_000_000,
+        query_parameters=[
+            bq.ScalarQueryParameter("start", "TIMESTAMP", start),
+            bq.ScalarQueryParameter("cutoff", "TIMESTAMP", _history_cutoff(start)),
+        ],
+    )).result()
+    return _select_history(rows, start, files, size)
+
+
+def _evaluate_volume(accepted, malformed, start, files, basis, counts, *, strict=False):
+    if not counts:
+        return RunGuardrailResult(status="warming_up", basis=basis)
+    average = sum(counts) / len(counts)
+    ratio = float(os.getenv("GDELT_MIN_ACCEPTED_ROW_RATIO", str(DEFAULT_MIN_ACCEPTED_ROW_RATIO)))
+    if not 0 < ratio <= 1:
+        raise ValueError("Invalid GDELT_MIN_ACCEPTED_ROW_RATIO")
+    normal_limit = average * ratio
+    threshold = normal_limit
+    # Verified weekday Christmas sample in docs/history/gdelt_volume_20261226.md.
+    # Bound the adjustment to half the normal threshold. No weekend stacking,
+    # extrapolation to other slots, or relaxation for parser errors.
+    reference = HOLIDAY_REFERENCE.get((start.strftime("%m-%d %H:%M"), files))
+    if reference and basis == "weekday_slot" and start.weekday() < 5 and not malformed and not strict:
+        label, holiday_rows, previous_week = reference
+        threshold *= max(0.5, min(1.0, holiday_rows / previous_week))
+        basis = f"weekday_slot_{label}"
+    low = accepted < threshold
+    status = "low" if low else "seasonal" if accepted < normal_limit else "normal"
+    if low:
+        message = (f"GDELT validation warning: accepted row count {accepted} fell below "
+                   f"{threshold:.1f} based on {basis} average {average:.1f}.")
+        if strict:
+            raise RuntimeError(message.replace("warning", "failed"))
+        print(message)
+    return RunGuardrailResult(low, average, threshold, status, basis)
 
 
 def _import_bigquery():
@@ -1285,15 +1342,6 @@ def _resolve_project_id() -> str | None:
         or os.getenv("TIDINGSIQ_GCP_PROJECT")
         or os.getenv("GOOGLE_CLOUD_PROJECT")
     )
-
-
-def _table_fqn(project_id: str, table_name: str) -> str:
-    normalized = table_name.strip().strip("`")
-    if normalized.count(".") == 1:
-        return f"{project_id}.{normalized}"
-    if normalized.count(".") == 2:
-        return normalized
-    raise ValueError("table name must be dataset.table or project.dataset.table")
 
 
 def _parse_gdelt_timestamp(value: str) -> datetime | None:

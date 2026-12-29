@@ -17,7 +17,7 @@ environment. The public URL is <https://tidingsiq-app-eglccrtc7q-el.a.run.app/>.
 | Runtime | Trigger, Asia/Kolkata | Identity boundary |
 |---|---|---|
 | Bruin pipeline job | Daily 06:00 | Pipeline warehouse editor |
-| Report job | Daily 06:20 | Gold read-only plus BigQuery job submission |
+| Report job | Daily 06:20 | Gold read-only, BigQuery job submission and conditional archive health read |
 | Static publisher job | Daily 06:30 | Gold reader, job submission, feed-bucket objectUser |
 | Bronze archive job | 03:15 and 15:15 daily | Bronze editor and archive-bucket objectAdmin |
 | nginx frontend service | HTTP requests | Feed-bucket objectViewer, read-only mount |
@@ -123,8 +123,8 @@ local Terraform variables and reconcile state after imperative deployments.
 
 Keep their releases independent of the frontend. Build the pipeline image using
 `pipeline/bruin/Dockerfile`, pin the intended runtime digests, and manually smoke
-test changed jobs. The archive has its own `bronze_archive_container_image`
-override; do not overwrite it blindly during a pipeline-only release. A warehouse
+test changed jobs. Preserve the separate `bronze_archive_container_image` and
+`reporting_container_image` overrides during pipeline-only releases. A warehouse
 reset is an exceptional destructive operation, not a normal deployment step.
 
 See [pipeline runtime instructions](../pipeline/bruin/README.md) and the

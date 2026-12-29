@@ -119,6 +119,11 @@ def build_report_payload(
         "bronze_low_volume_streak": int(
             latest_metrics.get("consecutive_complete_low_volume_run_count", 0) or 0
         ),
+        "run_origin": latest_metrics.get("latest_bronze_run_origin"),
+        "scheduled_volume_status": latest_metrics.get("scheduled_volume_status"),
+        "scheduled_volume_basis": latest_metrics.get("scheduled_volume_basis"),
+        "scheduled_volume_threshold": latest_metrics.get("scheduled_volume_threshold"),
+        "scheduled_volume_rows": latest_metrics.get("scheduled_volume_rows"),
         "bronze_row_count": int(latest_metrics.get("bronze_row_count", 0)),
         "silver_row_count": int(latest_metrics.get("silver_row_count", 0)),
         "silver_canonical_row_count": int(
@@ -151,6 +156,9 @@ def build_summary_line(report: dict[str, object]) -> str:
         f"bronze_files={report['bronze_files_downloaded']}/{report['bronze_files_expected']} "
         f"bronze_low_volume={report['bronze_low_volume']} "
         f"bronze_low_volume_streak={report['bronze_low_volume_streak']} "
+        f"origin={report.get('run_origin')} scheduled_volume={report.get('scheduled_volume_status')} "
+        f"basis={report.get('scheduled_volume_basis')} scheduled_rows={report.get('scheduled_volume_rows')} "
+        f"threshold={report.get('scheduled_volume_threshold')} "
         f"bronze={report['bronze_row_count']} "
         f"silver={report['silver_row_count']} "
         f"canonical={report['silver_canonical_row_count']} "
@@ -161,6 +169,8 @@ def build_summary_line(report: dict[str, object]) -> str:
         f"avg_happy={report['gold_avg_happy_factor']} "
         f"max_happy={report['gold_max_happy_factor']} "
         f"top_exclusions={exclusion_text} "
+        f"archive={report.get('archive_status', 'disabled')} "
+        f"archive_remaining={report.get('archive_remaining', 'unknown')} "
         f"action={report['action_needed']}"
     )
 
@@ -198,7 +208,9 @@ select
   latest_bronze_ingestion_downloaded_file_count,
   latest_bronze_ingestion_is_complete,
   latest_bronze_ingestion_low_volume,
-  consecutive_complete_low_volume_run_count
+  consecutive_complete_low_volume_run_count,
+  latest_bronze_run_origin, scheduled_volume_status, scheduled_volume_basis,
+  scheduled_volume_threshold, scheduled_volume_rows
 from `{metrics_table_fqn}`
 order by audit_run_at desc
 limit 1
@@ -219,6 +231,32 @@ group by 1
 """
     rows = list(client.query(query).result())
     return {str(row["bucket"]): int(row["row_count"]) for row in rows}
+
+
+def add_archive_health(report, prefix, now):
+    if __package__:
+        from .archive_bronze_incremental import ObjectStore
+    else:
+        from archive_bronze_incremental import ObjectStore
+
+    try:
+        health = ObjectStore(prefix).read("health.json")
+        age = now - datetime.fromisoformat(health["checked_at"])
+        status = health["status"]
+        if not timedelta(0) <= age <= timedelta(hours=14):
+            status = "stale"
+        elif status not in ("healthy", "backlog", "failed"):
+            status = "unknown"
+        elif status == "healthy" and health.get("remaining") != 0:
+            status = "unknown"
+        report["archive_remaining"] = health.get("remaining", "unknown")
+        report["archive_checked_at"] = health["checked_at"]
+    except Exception as exc:
+        status = "unknown"
+        report["archive_read_error"] = type(exc).__name__
+    report["archive_status"] = status
+    if status != "healthy" and report["action_needed"] == "healthy":
+        report["action_needed"] = f"archive_{status}"
 
 
 def main() -> int:
@@ -249,6 +287,8 @@ def main() -> int:
         exclusion_counts=exclusion_counts,
     )
 
+    if prefix := os.getenv("TIDINGSIQ_ARCHIVE_PREFIX"):
+        add_archive_health(report, prefix, datetime.now(timezone.utc))
     print(json.dumps(report, sort_keys=True))
     print(build_summary_line(report))
     return 0

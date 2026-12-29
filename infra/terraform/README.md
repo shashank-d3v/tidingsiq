@@ -136,7 +136,8 @@ Examples in this document use placeholders such as `<GCP_PROJECT_ID>`, `<REGION>
 | `bronze_archive_dry_run` | No | `true` | Runs the Bronze archive worker in dry-run mode |
 | `bronze_archive_delete_after_export` | No | `false` | Enables capped pruning outside the 90-day serving horizon after verified archival |
 | `bronze_archive_memory_limit` | No | `512Mi` | Memory for server-side archive orchestration |
-| `bronze_archive_max_delete_rows` | No | `20000` | Delete guardrail for the Bronze archive worker |
+| `bronze_archive_max_delete_rows` | No | `20000` | Per-execution prune cap. Additional verified rows carry over. |
+| `reporting_container_image` | No | `""` | Optional reporting digest override. Defaults to the pipeline image. |
 | `enable_app_hosting` | No | `false` | Enables Artifact Registry and a direct public Cloud Run service for the frontend |
 | `app_artifact_repository_id` | No | `tidingsiq-app` | Artifact Registry repository ID for the app image |
 | `app_container_image` | No | derived | Pinned image URI for the frontend container |
@@ -242,6 +243,7 @@ If Bronze archive automation is enabled, Terraform also provisions:
 - a Cloud Scheduler HTTP job for the archive cadence
 - a log-based metric for repeated archive failures
 - a log-based metric for delete-enabled backlog detection
+- when pruning and reporting are enabled, a conditional read grant for the reporting account on only `automated/health.json` and a matching archive prefix environment variable
 - Monitoring alert policies for repeated failures and backlog accumulation
 
 If app hosting is enabled, Terraform also provisions:

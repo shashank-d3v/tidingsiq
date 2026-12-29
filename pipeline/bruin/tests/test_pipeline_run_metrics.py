@@ -52,25 +52,66 @@ class PipelineRunMetricsTest(unittest.TestCase):
             ingestion_id TEXT, latest_ingested_at TEXT, source_window_start TEXT, source_window_end TEXT,
             accepted_row_count INT, malformed_ratio REAL, expected_file_count INT,
             downloaded_file_count INT, missing_file_count INT, is_complete INT,
-            is_backfill INT, low_volume INT);
+            is_backfill INT, low_volume INT, run_origin TEXT, volume_status TEXT, volume_basis TEXT, volume_threshold REAL);
           CREATE TABLE silver.gdelt_news_refined (is_duplicate INT);
           INSERT INTO silver.gdelt_news_refined VALUES (0);
           CREATE TABLE gold.positive_news_feed (happy_factor REAL, ingested_at TEXT, published_at TEXT);
           INSERT INTO gold.positive_news_feed VALUES (80, '2026-09-29 06:00:00', '2026-09-29 04:00:00');
         ''')
         path = pathlib.Path(__file__).resolve().parents[1] / 'assets/gold/pipeline_run_metrics.sql'
+        self.landing_check = path.read_text().split(
+            "  - name: latest_complete_source_count_matches_bronze", 1
+        )[1].split("query: |", 1)[1].split("  - name:", 1)[0]
         self.sql = path.read_text().split('@bruin */', 1)[1].replace('current_timestamp()', 'CURRENT_TIMESTAMP')
 
-    def add(self, table, name, hour, *, files=4, backfill=False, low_volume=False):
-        self.db.execute(f'INSERT INTO bronze.{table} VALUES ({",".join("?" for _ in range(12))})', (
-            name, f'2026-09-29 {hour:02}:00:00', '2026-09-29 00:00:00', '2026-09-29 00:45:00',
+    def add(self, table, name, hour, *, files=4, backfill=False, low_volume=False,
+            origin="scheduled", status=None, slot=None):
+        start = hour if slot is None else slot
+        values = [
+            name, f'2026-09-29 {hour:02}:00:00', f'2026-09-29 {start:02}:00:00', f'2026-09-29 {start:02}:45:00',
             0 if files == 0 else 100, 0.0, 4, files, 4-files, files == 4, backfill, low_volume,
-        ))
+        ]
+        if table == "gdelt_ingestion_attempts":
+            values.extend([origin, status or ("low" if low_volume else "normal"), "weekday_slot", 50])
+        self.db.execute(f'INSERT INTO bronze.{table} VALUES ({",".join("?" for _ in values)})', values)
+
+    def test_manual_partial_backfill_and_retries_do_not_change_streak(self):
+        add = lambda name, h, **kwargs: self.add("gdelt_ingestion_attempts", name, h, **kwargs)
+        add("one", 1, low_volume=True)
+        add("retry", 2, slot=1, low_volume=True)
+        add("manual", 3, origin="manual")
+        add("two", 4, low_volume=True)
+        add("partial", 5, files=2)
+        add("repair", 6, backfill=True)
+        add("manual_low", 7, origin="manual", low_volume=True)
+        self.assertEqual(self.snapshot()["consecutive_complete_low_volume_run_count"], 2)
+        self.assertEqual(self.snapshot()["latest_bronze_run_origin"], "manual")
+        add("three", 8, low_volume=True)
+        self.assertEqual(self.snapshot()["consecutive_complete_low_volume_run_count"], 3)
+        add("manual_good", 9, origin="manual")
+        self.assertEqual(self.snapshot()["consecutive_complete_low_volume_run_count"], 3)
+        add("holiday", 10, low_volume=True, status="seasonal")
+        self.assertEqual(self.snapshot()["consecutive_complete_low_volume_run_count"], 0)
+        self.assertEqual(self.snapshot()["scheduled_volume_status"], "seasonal")
 
     def snapshot(self):
         rows = self.db.execute(self.sql).fetchall()
         self.assertEqual(len(rows), 1)
         return dict(rows[0])
+
+    def test_newer_backfill_cannot_hide_a_live_landing_mismatch(self):
+        def violations():
+            return self.db.execute(self.landing_check).fetchone()[0]
+
+        self.add("gdelt_ingestion_attempts", "repair", 10, backfill=True)
+        self.assertEqual(violations(), 0)
+        self.add("gdelt_ingestion_attempts", "live", 9)
+        self.assertEqual(violations(), 1)
+        self.db.execute("UPDATE bronze.gdelt_ingestion_attempts SET accepted_row_count=1 WHERE ingestion_id='live'")
+        self.add("gdelt_news_raw", "live", 9)
+        self.assertEqual(violations(), 0)
+        self.add("gdelt_ingestion_attempts", "partial", 11, files=2)
+        self.assertEqual(violations(), 0)
 
     def test_backfill_only_still_emits_warehouse_snapshot(self):
         self.add('gdelt_news_raw', 'backfill', 7, backfill=True)

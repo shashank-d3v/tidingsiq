@@ -15,7 +15,8 @@ Replace the placeholders in each command before use:
 - `<ARCHIVE_SCHEDULER_NAME>`
 - `<PIPELINE_IMAGE_URI>`
 - `<ARCHIVE_BUCKET_URI>`
-- `<ARCHIVE_CUTOFF_DATE>`
+- `<CHECKPOINT_CUTOFF_TIMESTAMP>`
+- `<REPORTING_IMAGE_URI>`
 - `<ENVIRONMENT>`
 - `<RESTRICTED_EGRESS_METRIC_NAME>`
 - `<APP_SERVICE_NAME>`
@@ -218,12 +219,49 @@ policy immediately. Backfills are excluded from that policy and must be checked
 synchronously by their operator. Corrupt ZIPs, parser failures, excessive malformed
 rows, and zero accepted rows from a downloaded archive remain hard failures.
 
-The adaptive volume check considers only complete, non-backfill ingestions with a
-five-run baseline. One or two low-volume observations warn; the third consecutive
-qualifying low-volume ingestion lands before the downstream Gold custom check fails.
-Partial and backfill ingestions neither advance nor reset the streak. The emergency
-`GDELT_LOW_ACCEPTED_ROW_ACTION=fail` override restores immediate Bronze failure and
-should remain disabled during normal operation.
+### GDELT volume triage
+
+Start with `GDELT_INGESTION_SUMMARY` (files and parsing), `GDELT_VOLUME`
+(origin, source rows, accepted rows, basis and threshold) and
+`DAILY_PIPELINE_SUMMARY` (latest live completeness and scheduled streak).
+The latest manual attempt can differ from the scheduled slot under evaluation.
+Check the underlying source date in UTC, which may precede the local run date.
+
+1. Treat missing files, empty archives, excessive malformed rows, count
+   discrepancies and stale feeds as separate quality issues. A seasonal label
+   cannot waive any of those checks.
+2. Compare all four source record ID multisets with retained Bronze using
+   `python3 scripts/audit_gdelt_window.py YYYYMMDDHHMM --project <GCP_PROJECT_ID>`.
+   Supply the first UTC batch timestamp. An unmatched ID or multiplicity
+   requires investigation. Compare equivalent historical slots with
+   `--source-only` instead of `--project`. Only use the warehouse comparison
+   while the window remains in hot storage.
+3. Check the last five distinct complete scheduled peers for the same UTC
+   weekday and slot. Fallbacks are same time and then recent scheduled slots
+   of equal width. Both replay and live evaluation include attempts with
+   `latest_ingested_at` at or after the source window start minus 120 days.
+   Candidate source windows must precede the target. A manual or partial
+   attempt cannot advance or reset the
+   streak. An ordinary or verified seasonal scheduled result ends the streak.
+   The third consecutive unexpected low fails the Gold check and prevents
+   publication. A manual success cannot clear that failure.
+4. Use direct Cloud Run execution for manual checks. A forced Cloud Scheduler
+   invocation uses the scheduler identity and counts as scheduled. Explicit
+   historical runs remain backfills. Failure to resolve the configured Cloud
+   Run caller is fatal. Keep the job-scoped viewer binding and the configured
+   scheduler identity and job region in sync.
+5. The emergency `GDELT_LOW_ACCEPTED_ROW_ACTION=fail` setting rejects a
+   scheduled drop below the ordinary threshold immediately, without holiday
+   relaxation. Never lower completeness limits to make a low window pass.
+   Review the [source evidence and reference policy](history/gdelt_volume_20261226.md)
+   before changing seasonal rules.
+
+The landing check first excludes backfills and then selects the most recent
+live attempt. A later backfill cannot suppress a live count mismatch. On a new
+warehouse the worker creates the partitioned attempt ledger before its first
+scheduled history query. Empty history gives `warming_up`. Creation, read and
+permission errors propagate. Existing installations still need the additive
+schema migration for missing fields.
 
 Before deploying a schema-changing image:
 
@@ -233,7 +271,8 @@ Before deploying a schema-changing image:
 3. Run `scripts/migrate_gdelt_reliability_schema.sh <GCP_PROJECT_ID>`; this also creates
    the partitioned source-attempt ledger required by the metrics query. Run it
    before a metrics-only deployment, even if the additive columns already exist.
-4. Verify the additive columns and confirm the pipeline service account can append to both expanded tables.
+4. On an upgrade, [replay verified historical origins](../scripts/README.md#gdelt-volume-audit-and-replay)
+   before enabling the new check. Verify the additive columns and confirm the pipeline service account can append to both expanded tables.
 5. Apply the reviewed Terraform plan and immutable image digest, preserving one task,
    one worker, `4Gi`, `3600s`, and `maxRetries=0`.
 6. Run a manual canary. Do not resume either scheduler until a complete `4/4` canary
@@ -442,8 +481,34 @@ See [September recovery](history/incident_20260928.md) for the verified cutover 
 
 Normal archival exports data after 45 days. Optional `--prune-after-days 90`
 removes only checkpoint-covered rows outside both the ingestion and publication
-90-day horizons. The default prune cap is 20,000 rows; a backlog above that cap
-fails before deletion and needs a verified catch-up operation.
+90-day horizons. Each execution processes at most 20,000 rows by default, oldest ingestion
+first. Identical ingestion timestamp and source ID pairs stay together. If the
+oldest group alone exceeds the cap, stop and investigate the duplicate keys.
+The worker resolves the relevant Parquet files through the committed chain.
+Inside one BigQuery transaction it compares full rows and multiplicities
+in both directions for the picked keys. Even one extra Parquet payload on a
+picked key blocks deletion. Unselected keys in the same file are expected.
+Only after exact agreement does it delete eligible keys and assert affected
+and remaining counts. See the [December 29 verification](history/review_20261229.md).
+Missing data, a broken chain, bootstrap-only coverage or a mismatch blocks pruning.
+Never raise the cap or bypass the archive check to drain a backlog.
+
+Read `BRONZE_EXPORT_SUMMARY`, `BRONZE_RETENTION_SUMMARY` and the overall
+`BRONZE_ARCHIVE_SUMMARY` together. An export no-op can still prune rows.
+For a backlog, compare successive remaining counts. Allow the next scheduled
+run or execute serially after verifying the previous execution completed.
+For unusual catch-up work take a recovery snapshot first, reconcile planned
+victims against committed files, and verify the retained plus archived rows
+against that snapshot before resuming other writes. See the
+[December audit and recovery procedure](history/incident_20261226.md).
+
+With active pruning the worker writes `automated/health.json`. The daily report
+reads only this object. Backlog, failure, unknown state or a check older than
+14 hours changes an otherwise healthy action to `archive_<status>`. This threshold
+assumes the twice-daily schedule. Check both job execution states and log metrics
+if the health object is stale. A process killed before writing it may leave the
+previous value in place. A health-write failure can occur after commit, so check
+the transaction ID and live counts before retrying.
 
 A repeated completed window is a no-op. A crashed worker may leave
 `automated/archive.lock`; confirm its execution has terminated before removing
@@ -504,16 +569,16 @@ gcloud scheduler jobs run <ARCHIVE_SCHEDULER_NAME> \
   --project=<GCP_PROJECT_ID>
 ```
 
-Check the current eligible Bronze backlog against the archive cutoff:
+Estimate the hot retention backlog using the current checkpoint timestamp.
+Keep the UTC midnight cutoff and strict comparisons identical to the worker.
 
-```bash
-bq query --use_legacy_sql=false "select count(*) as eligible_rows, min(ingested_at) as oldest_eligible_ingested_at from \`<GCP_PROJECT_ID>.bronze.gdelt_news_raw\` where ingested_at < timestamp_sub(timestamp_trunc(current_timestamp(), day), interval 45 day)"
-```
-
-Validate exported parquet row count for a specific cutoff date:
-
-```bash
-bq query --use_legacy_sql=false "create or replace external table \`<GCP_PROJECT_ID>.bronze_staging.archive_validation\` options(format='PARQUET', uris=['<ARCHIVE_BUCKET_URI>/automated/bronze_gdelt_news_raw/cutoff_date=<ARCHIVE_CUTOFF_DATE>/*.parquet']); select count(*) as exported_rows from \`<GCP_PROJECT_ID>.bronze_staging.archive_validation\`"
+```sql
+DECLARE cutoff TIMESTAMP DEFAULT LEAST(
+  TIMESTAMP('<CHECKPOINT_CUTOFF_TIMESTAMP>'),
+  TIMESTAMP_SUB(TIMESTAMP_TRUNC(CURRENT_TIMESTAMP(), DAY), INTERVAL 90 DAY));
+SELECT COUNT(*) AS eligible_rows, MIN(ingested_at) AS oldest
+FROM `<GCP_PROJECT_ID>.bronze.gdelt_news_raw`
+WHERE ingested_at < cutoff AND COALESCE(published_at, ingested_at) < cutoff;
 ```
 
 ## Image And Deployment Debug
@@ -540,13 +605,13 @@ gcloud run jobs update <PIPELINE_JOB_NAME> \
   --image=<PIPELINE_IMAGE_URI>
 ```
 
-Update the reporting job to the same image:
+Use the reviewed reporting image when pinned separately via `reporting_container_image`. Otherwise use the shared pipeline image:
 
 ```bash
 gcloud run jobs update <REPORTING_JOB_NAME> \
   --region=<REGION> \
   --project=<GCP_PROJECT_ID> \
-  --image=<PIPELINE_IMAGE_URI>
+  --image=<REPORTING_IMAGE_URI>
 ```
 
 Update the Bronze archive job only when its separately reviewed image changes:

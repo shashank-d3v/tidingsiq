@@ -441,7 +441,7 @@ class GdeltNewsRawTest(unittest.TestCase):
         with mock.patch.object(
             gdelt_news_raw,
             "_fetch_recent_accepted_row_counts",
-            return_value=[100, 120, 110, 90, 100],
+            return_value=("weekday_slot", [100, 120, 110, 90, 100]),
         ):
             with mock.patch("builtins.print") as print_mock:
                 gdelt_news_raw._enforce_run_guardrails(
@@ -456,7 +456,7 @@ class GdeltNewsRawTest(unittest.TestCase):
         with mock.patch.object(
             gdelt_news_raw,
             "_fetch_recent_accepted_row_counts",
-            return_value=[100, 120, 110, 90, 100],
+            return_value=("weekday_slot", [100, 120, 110, 90, 100]),
         ):
             with mock.patch.dict(
                 "os.environ",
@@ -474,7 +474,7 @@ class GdeltNewsRawTest(unittest.TestCase):
         with mock.patch.object(
             gdelt_news_raw,
             "_fetch_recent_accepted_row_counts",
-            return_value=[100, 120, 110, 90, 100],
+            return_value=("weekday_slot", [100, 120, 110, 90, 100]),
         ):
             gdelt_news_raw._enforce_run_guardrails(
                 accepted_rows=80,
@@ -905,11 +905,79 @@ class GdeltNewsRawTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "write failed"):
                 gdelt_news_raw._persist_source_attempt(attempt)
 
+    def test_scheduled_cold_start_initializes_partitioned_ledger_before_read(self):
+        bq = mock.MagicMock()
+        client = bq.Client.return_value
+        client.query.return_value.result.return_value = []
+        start = self._valid_batch_time()
+        with mock.patch.object(gdelt_news_raw, "_import_bigquery", return_value=bq), mock.patch.object(
+            gdelt_news_raw, "_resolve_project_id", return_value="example-project"
+        ):
+            result = gdelt_news_raw._enforce_run_guardrails(
+                accepted_rows=12, total_rows_seen=12, malformed_rows=0, window_start=start)
+            self.assertEqual(result.status, "warming_up")
+            self.assertIsNone(result.low_volume)
+            self.assertEqual([call[0] for call in client.method_calls][:2], ["create_table", "query"])
+            client.create_table.assert_called_once_with(bq.Table.return_value, exists_ok=True)
+            bq.TimePartitioning.assert_called_once_with(field="latest_ingested_at")
+            self.assertIn("example-project.bronze.gdelt_ingestion_attempts", client.query.call_args.args[0])
+            bq.ScalarQueryParameter.assert_any_call(
+                "cutoff", "TIMESTAMP", start - gdelt_news_raw.timedelta(days=120))
+            client.query.side_effect = RuntimeError("history unavailable")
+            with self.assertRaisesRegex(RuntimeError, "history unavailable"):
+                gdelt_news_raw._fetch_recent_accepted_row_counts(start, 4, 5)
+
+    def test_weekday_slot_uses_only_distinct_complete_scheduled_peers(self):
+        start = datetime(2026, 12, 25, 22, 15, tzinfo=timezone.utc)
+        def sample(days, count, **kwargs):
+            ts = start - gdelt_news_raw.timedelta(days=days)
+            return dict(dict(latest_ingested_at=ts, source_window_start=ts, source_window_end=ts + gdelt_news_raw.timedelta(minutes=45),
+                             expected_file_count=4, downloaded_file_count=4, run_origin="scheduled",
+                             is_complete=True, is_backfill=False, accepted_row_count=count), **kwargs)
+        history = [sample(0, 8), sample(1, 9), sample(7, 1, run_origin="manual"),
+                   sample(14, 2, is_backfill=True), sample(21, 3, is_complete=False),
+                   sample(7.25, 4), sample(28, 5, downloaded_file_count=3)]
+        history += [sample(d, d*100) for d in [7,14,21,28,35,42]] + [sample(7, 1)]
+        self.assertEqual(gdelt_news_raw._select_history(history, start, 4, 5),
+                         ("weekday_slot", [700, 1400, 2100, 2800, 3500]))
+
+    def test_holiday_is_bounded_and_slot_specific(self):
+        start = datetime(2026, 12, 25, 22, 15, tzinfo=timezone.utc)
+        def check(count, at=start, malformed=0, **kwargs):
+            return gdelt_news_raw._evaluate_volume(count, malformed, at, 4, "weekday_slot",
+                                                   [4755,4696,5193,2992,4961], **kwargs)
+        result = check(1669)
+        self.assertEqual(result.status, "seasonal")
+        self.assertAlmostEqual(result.low_volume_threshold, 1129.85)
+        self.assertTrue(check(1100).low_volume)
+        self.assertTrue(check(1669, start.replace(hour=4)).low_volume)
+        self.assertTrue(check(1669, start.replace(year=2027)).low_volume)
+        self.assertTrue(check(1669, malformed=1).low_volume)
+        with self.assertRaises(RuntimeError):
+            check(1669, strict=True)
+
+    def test_origin_uses_creator_and_fails_closed(self):
+        window = types.SimpleNamespace(is_backfill=False, selection_mode="manifest")
+        with mock.patch.dict(os.environ, {"CLOUD_RUN_EXECUTION": "job-123", "CLOUD_RUN_JOB": "job",
+                             "GDELT_JOB_REGION": "asia-south1", "GDELT_SCHEDULER_IDENTITY": "timer",
+                             "BRUIN_PROJECT_ID": "example-project"}, clear=True), mock.patch(
+                             "google.auth.default", return_value=(None,None)), mock.patch(
+                             "google.auth.transport.requests.AuthorizedSession") as session:
+            response = session.return_value.__enter__.return_value.get.return_value
+            for creator, expected in [("timer","scheduled"), ("human","manual")]:
+                response.json.return_value = {"creator": creator}
+                self.assertEqual(gdelt_news_raw._run_origin(window), expected)
+            response.json.return_value = {}
+            with self.assertRaises(RuntimeError):
+                gdelt_news_raw._run_origin(window)
+            window.is_backfill = True
+            self.assertEqual(gdelt_news_raw._run_origin(window), "backfill")
+
     def test_low_volume_waits_for_full_five_run_baseline(self) -> None:
         with mock.patch.object(
             gdelt_news_raw,
             "_fetch_recent_accepted_row_counts",
-            return_value=[100, 100, 100, 100],
+            return_value=("warming_up", []),
         ):
             result = gdelt_news_raw._enforce_run_guardrails(
                 accepted_rows=1,

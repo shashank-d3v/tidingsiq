@@ -31,6 +31,7 @@ bigquery_location = "<BIGQUERY_LOCATION>"
 # enable_pipeline_reporting = true
 # enable_bronze_archive_automation = true
 # notification_email_recipient = "<NOTIFICATION_EMAIL>"
+# reporting_container_image = "<REPORTING_IMAGE_URI_OR_DIGEST>"
 # reporting_job_name = "<REPORTING_JOB_NAME>"
 # reporting_scheduler_name = "<REPORTING_SCHEDULER_NAME>"
 # reporting_schedule = "20 6 * * *"

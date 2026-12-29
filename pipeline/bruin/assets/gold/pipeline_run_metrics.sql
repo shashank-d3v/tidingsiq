@@ -71,37 +71,27 @@ custom_checks:
         )
       )
   - name: complete_bronze_ingestion_low_volume_streak_is_below_limit
-    description: Fail only after three complete live Bronze ingestions are consecutively low-volume.
+    description: Fail on the third consecutive unexpected low scheduled window using the same metric as publication.
     query: |
-      with bronze_ingestions as (
-        select
-          ingestion_id,
-          max(ingested_at) as latest_ingested_at,
-          coalesce(
-            logical_or(bronze_run_is_complete),
-            max(bronze_run_downloaded_file_count) >= 4
-          ) as is_complete,
-          coalesce(logical_or(bronze_run_is_backfill), false) as is_backfill,
-          logical_or(bronze_run_low_volume) as low_volume
-        from bronze.gdelt_news_raw
-        group by ingestion_id
-      ),
-      qualified as (
-        select
-          low_volume,
-          row_number() over (order by latest_ingested_at desc, ingestion_id desc) as run_rank
-        from bronze_ingestions
-        where is_complete
-          and not is_backfill
-          and low_volume is not null
+      select if(consecutive_complete_low_volume_run_count >= 3, 1, 0)
+      from gold.pipeline_run_metrics
+      order by audit_run_at desc
+      limit 1
+  - name: latest_complete_source_count_matches_bronze
+    description: A complete live download must land every accepted record before publication.
+    query: |
+      with latest as (
+        select ingestion_id, accepted_row_count, is_complete
+        from bronze.gdelt_ingestion_attempts
+        where not is_backfill
+        order by latest_ingested_at desc, ingestion_id desc
+        limit 1
       )
-      select if(
-        countif(run_rank <= 3) = 3
-        and countif(run_rank <= 3 and low_volume) = 3,
-        1,
-        0
+      select count(*) from latest
+      where is_complete and accepted_row_count != (
+        select count(*) from bronze.gdelt_news_raw
+        where ingestion_id = (select ingestion_id from latest)
       )
-      from qualified
   - name: latest_bronze_ingestion_malformed_ratio_is_low
     description: The latest Bronze ingestion malformed-row ratio should remain low.
     query: |
@@ -203,6 +193,16 @@ columns:
     type: boolean
   - name: consecutive_complete_low_volume_run_count
     type: integer
+  - name: latest_bronze_run_origin
+    type: string
+  - name: scheduled_volume_status
+    type: string
+  - name: scheduled_volume_basis
+    type: string
+  - name: scheduled_volume_threshold
+    type: float
+  - name: scheduled_volume_rows
+    type: integer
 @bruin */
 
 with bronze_metrics as (
@@ -271,6 +271,7 @@ latest_bronze_ingestion as (
 
 latest_bronze_ingestion_metrics as (
   select
+    ingestion_id,
     accepted_row_count as latest_bronze_ingestion_accepted_row_count,
     malformed_ratio as latest_bronze_ingestion_malformed_ratio,
     source_window_start as latest_bronze_source_window_start,
@@ -284,14 +285,23 @@ latest_bronze_ingestion_metrics as (
   where ingestion_id = (select ingestion_id from latest_bronze_ingestion)
 ),
 
+scheduled_windows as (
+  select *,
+    row_number() over (partition by source_window_start, source_window_end
+                       order by latest_ingested_at desc, ingestion_id desc) as attempt_rank
+  from bronze.gdelt_ingestion_attempts
+  where run_origin = 'scheduled' and is_complete and not is_backfill
+    and downloaded_file_count = expected_file_count
+    and volume_status in ('normal', 'low', 'seasonal')
+),
+
 qualified_live_volume_runs as (
   select
-    low_volume,
-    row_number() over (order by latest_ingested_at desc, ingestion_id desc) as run_rank
-  from bronze_ingestion_rollup
-  where is_complete
-    and not is_backfill
-    and low_volume is not null
+    volume_status, volume_basis, volume_threshold, accepted_row_count,
+    volume_status = 'low' as low_volume,
+    row_number() over (order by source_window_start desc, ingestion_id desc) as run_rank
+  from scheduled_windows
+  where attempt_rank = 1
 ),
 
 low_volume_streak as (
@@ -348,9 +358,17 @@ select
   latest_bronze_ingestion_metrics.latest_bronze_ingestion_missing_file_count,
   latest_bronze_ingestion_metrics.latest_bronze_ingestion_is_complete,
   latest_bronze_ingestion_metrics.latest_bronze_ingestion_low_volume,
-  low_volume_streak.consecutive_complete_low_volume_run_count
+  low_volume_streak.consecutive_complete_low_volume_run_count,
+  attempt.run_origin as latest_bronze_run_origin,
+  scheduled.volume_status as scheduled_volume_status,
+  scheduled.volume_basis as scheduled_volume_basis,
+  scheduled.volume_threshold as scheduled_volume_threshold,
+  scheduled.accepted_row_count as scheduled_volume_rows
 from bronze_metrics
 cross join silver_metrics
 left join latest_bronze_ingestion_metrics on true
+left join bronze.gdelt_ingestion_attempts attempt
+  on attempt.ingestion_id = latest_bronze_ingestion_metrics.ingestion_id
+left join qualified_live_volume_runs scheduled on scheduled.run_rank = 1
 cross join low_volume_streak
 cross join gold_metrics

@@ -26,6 +26,7 @@ flowchart LR
     Feed --> Frontend["Cloud Run nginx: read-only mount"]
     Frontend --> Browser["Brief, Pulse, Methodology"]
     Bronze --> Archive["Checkpointed archive job"]
+    Archive -->|health.json only| Report
     Archive --> Parquet["Private GCS: immutable Parquet batches"]
     Scheduler["Cloud Scheduler"] --> Ingest
     Scheduler --> Publisher
@@ -104,7 +105,7 @@ lag. A loaded edition older than 36 hours produces a visible notice.
 
 ### Reporting and archival
 
-Reporting reads Gold summaries and emits `DAILY_PIPELINE_SUMMARY` for Monitoring.
+Reporting reads Gold summaries and the latest archive health object when pruning is enabled. It emits `DAILY_PIPELINE_SUMMARY` for Monitoring.
 The archive worker is `scripts/archive_bronze_incremental.py`: a conditional GCS
 lock, persisted checkpoint, immutable batch paths, full-row Parquet verification,
 and guarded pruning prevent repeated full-history exports and premature deletion.

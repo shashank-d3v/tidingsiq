@@ -73,8 +73,8 @@ Requirements:
 
 ## GDELT reliability schema migration
 
-`migrate_gdelt_reliability_schema.sh` applies the idempotent additive migration in
-`migrations/20260826_gdelt_reliability.sql`. It expands Bronze ingestion metadata and
+`migrate_gdelt_reliability_schema.sh` applies both additive migrations in
+`migrations/20260826_gdelt_reliability.sql` and `migrations/20261226_gdelt_volume.sql`. It expands Bronze ingestion metadata and
 Gold operational metrics without recreating tables, changing partitioning, or
 backfilling historical values. It also creates the partitioned
 `bronze.gdelt_ingestion_attempts` ledger needed by the updated metrics query.
@@ -118,7 +118,9 @@ scripts/reset_warehouse.sh <GCP_PROJECT_ID>
 `archive_bronze_incremental.py` is the scheduled archive worker. It exports after
 45 days, verifies full Parquet row equivalence, and advances a persisted GCS
 checkpoint under a generation lock. `--prune-after-days 90 --max-delete-rows 20000`
-retains the complete serving horizon and limits daily pruning. Read `bootstrap.json`
+retains the complete serving horizon and limits pruning per execution. Remaining eligible
+rows carry forward. Each batch is checked against committed Parquet before
+deletion. Read `bootstrap.json`
 plus the checkpoint's manifest chain when restoring; do not union orphaned batches.
 The legacy `archive_bronze.py` is only for explicitly scoped recovery exports.
 
@@ -129,3 +131,33 @@ after all windows pass. It preserves newer versions, retains staging for two day
 and must be followed by one full pipeline run. It is not a continuous-day backfill.
 
 See `docs/history/incident_20260928.md` for migration prerequisites and verified recovery.
+
+
+## GDELT volume audit and replay
+
+`audit_gdelt_window.py` independently counts record IDs in four public ZIPs
+without running ingestion. See the [runbook](../docs/operations_runbook.md#gdelt-volume-triage).
+
+`replay_gdelt_volume.py` is a one-time upgrade helper for a populated attempt
+ledger. It uses the December policy defaults (five peers and a 50% ratio).
+Both replay and live evaluation apply the same inclusive 120-day ingestion
+cutoff relative to the target source window. Use Python 3.11+, pandas,
+google-cloud-bigquery and application default
+credentials. Save execution metadata outside the repository in a private
+directory. It includes caller identities. Export enough history to cover all
+unlabelled attempts. Retain prior snapshots before any schema change.
+
+```sh
+gcloud run jobs executions list --job=<PIPELINE_JOB_NAME> --project=<GCP_PROJECT_ID> \
+  --region=<REGION> --limit=100 \
+  --format='csv[no-heading](metadata.name,metadata.creationTimestamp,status.completionTime,metadata.annotations."run.googleapis.com/creator")' > "$PRIVATE_DIR/executions.csv"
+python3 scripts/replay_gdelt_volume.py --project <GCP_PROJECT_ID> \
+  --scheduler <SCHEDULER_SERVICE_ACCOUNT_EMAIL> --executions "$PRIVATE_DIR/executions.csv"
+```
+
+Review the dry run. Each attempt must fall inside exactly one execution with
+a known creator. Resolve missing or overlapping execution evidence before
+proceeding. Append `--apply` only for the approved migration. The transaction
+fills null monitoring fields only, verifies the affected count, and preserves
+legacy flags and historical Gold rows. Repeating a completed migration should
+produce no updates. A fresh empty deployment needs no replay.

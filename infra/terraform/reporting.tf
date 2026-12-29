@@ -1,4 +1,5 @@
 locals {
+  report_archive_health     = var.enable_pipeline_reporting && var.enable_bronze_archive_automation && var.bronze_archive_delete_after_export && !var.bronze_archive_dry_run
   enable_notification_email = trimspace(var.notification_email_recipient) != ""
 }
 
@@ -27,6 +28,18 @@ resource "google_bigquery_dataset_iam_member" "reporting_gold_viewer" {
   member     = "serviceAccount:${google_service_account.reporting[0].email}"
 }
 
+resource "google_storage_bucket_iam_member" "reporting_archive_health" {
+  count  = local.report_archive_health ? 1 : 0
+  bucket = google_storage_bucket.bronze_archive.name
+  role   = "roles/storage.objectViewer"
+  member = "serviceAccount:${google_service_account.reporting[0].email}"
+
+  condition {
+    title      = "read_archive_health_only"
+    expression = "resource.name == 'projects/_/buckets/${google_storage_bucket.bronze_archive.name}/objects/automated/health.json'"
+  }
+}
+
 resource "google_cloud_run_v2_job" "reporting" {
   count = var.enable_pipeline_reporting ? 1 : 0
 
@@ -46,9 +59,17 @@ resource "google_cloud_run_v2_job" "reporting" {
       timeout         = "600s"
 
       containers {
-        image   = local.pipeline_container_image
+        image   = trimspace(var.reporting_container_image) != "" ? trimspace(var.reporting_container_image) : local.pipeline_container_image
         command = ["python3"]
         args    = ["scripts/daily_pipeline_report.py"]
+
+        dynamic "env" {
+          for_each = local.report_archive_health ? [1] : []
+          content {
+            name  = "TIDINGSIQ_ARCHIVE_PREFIX"
+            value = "gs://${google_storage_bucket.bronze_archive.name}/automated"
+          }
+        }
 
         env {
           name  = "TIDINGSIQ_GCP_PROJECT"
@@ -87,6 +108,7 @@ resource "google_cloud_run_v2_job" "reporting" {
 
   depends_on = [
     google_artifact_registry_repository_iam_member.cloud_run_service_agent_reader,
+    google_storage_bucket_iam_member.reporting_archive_health,
   ]
 }
 

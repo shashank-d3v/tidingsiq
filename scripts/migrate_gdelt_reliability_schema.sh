@@ -18,7 +18,7 @@ case "$project_id" in
     ;;
 esac
 
-migration_sql=$(sed "s/__PROJECT_ID__/${project_id}/g" "$migration_file")
+migration_sql=$(sed "s/__PROJECT_ID__/${project_id}/g" "$migration_file" "$script_dir/migrations/20261226_gdelt_volume.sql")
 bq query \
   --project_id="$project_id" \
   --location="$location" \

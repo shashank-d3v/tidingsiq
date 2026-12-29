@@ -83,7 +83,7 @@ One ingested source record per row.
 | bronze_run_missing_file_count | INT64 | No | Internal | Number of unavailable expected archives after bounded retries |
 | bronze_run_is_complete | BOOL | No | Internal | Whether every expected archive downloaded |
 | bronze_run_is_backfill | BOOL | No | Internal | Whether the ingestion used an explicit historical interval |
-| bronze_run_low_volume | BOOL | No | Internal | Complete live-window volume result; null for partial/backfill windows |
+| bronze_run_low_volume | BOOL | No | Internal | Scheduled adaptive decision, null for manual, incomplete, backfill or warm-up windows under the December policy |
 | bronze_run_baseline_average_accepted_row_count | FLOAT64 | No | Internal | Average accepted rows across the prior five complete live ingestions |
 | bronze_run_low_volume_threshold | FLOAT64 | No | Internal | Accepted-row threshold used to set the low-volume flag |
 | raw_payload | STRING | No | Internal | JSON-encoded payload retained for audit and debugging |
@@ -112,6 +112,15 @@ and the nullable low-volume result. A deterministic BigQuery load-job ID protect
 the append against retries of the same job. This is a source-availability ledger,
 not proof that Bruin subsequently committed the article rows. Hard parsing/load
 failures remain covered by the existing pipeline failure path.
+
+The December migration adds nullable `run_origin` (scheduled, manual or backfill),
+`execution_name` (Cloud Run execution, when available), `volume_status` (normal,
+seasonal, low, warming_up or not_evaluated), `volume_basis` (peer group or holiday
+reference), `volume_average` and `volume_threshold` (FLOAT64 counts). New attempts
+with a complete live window must reconcile accepted count against landed Bronze
+when the Gold checks run. Historical `low_volume` flags remain as originally
+recorded. Use `volume_status` for the revised interpretation. See the
+[replay evidence](history/gdelt_volume_20261226.md).
 
 ## Silver Contract
 
@@ -293,7 +302,12 @@ One appended operational run snapshot row.
 | latest_bronze_ingestion_missing_file_count | INT64 | No | Derived | Missing archives in the latest non-backfill Bronze ingestion |
 | latest_bronze_ingestion_is_complete | BOOL | No | Derived | Completeness of the latest non-backfill Bronze ingestion |
 | latest_bronze_ingestion_low_volume | BOOL | No | Derived | Low-volume flag for the latest qualifying ingestion |
-| consecutive_complete_low_volume_run_count | INT64 | No | Derived | Adaptive complete-live-window low-volume streak, capped at three |
+| consecutive_complete_low_volume_run_count | INT64 | No | Derived | Consecutive distinct complete scheduled windows classified low, capped at three |
+| latest_bronze_run_origin | STRING | No | Derived | Origin of latest non-backfill source attempt |
+| scheduled_volume_status | STRING | No | Derived | Decision for latest evaluated scheduled slot |
+| scheduled_volume_basis | STRING | No | Derived | Comparison population or versioned reference |
+| scheduled_volume_threshold | FLOAT64 | No | Derived | Minimum accepted count for that slot |
+| scheduled_volume_rows | INT64 | No | Derived | Actual accepted rows in that slot |
 | gold_row_count | INT64 | Yes | Derived | Current serving-table row count |
 | gold_min_happy_factor | FLOAT64 | No | Derived | Current minimum `happy_factor` |
 | gold_avg_happy_factor | FLOAT64 | No | Derived | Current average `happy_factor` |

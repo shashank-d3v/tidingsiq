@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import unittest
+from unittest.mock import patch
 
 from scripts.daily_pipeline_report import (
     SUMMARY_MARKER,
+    add_archive_health,
     build_report_payload,
     build_summary_line,
     determine_action_needed,
@@ -12,6 +14,28 @@ from scripts.daily_pipeline_report import (
 
 
 class DailyPipelineReportTest(unittest.TestCase):
+    @patch("scripts.archive_bronze_incremental.ObjectStore")
+    def test_archive_health_cannot_mask_an_existing_failure(self, store):
+        now = datetime(2026, 12, 26, 12, tzinfo=timezone.utc)
+        for status, remaining, expected in [
+            ("healthy", 0, "healthy"), ("failed", None, "archive_failed"),
+            ("backlog", 100, "archive_backlog"), ("healthy", 1, "archive_unknown"),
+        ]:
+            store.return_value.read.return_value = dict(status=status, remaining=remaining,
+                                                       checked_at=now.isoformat())
+            report = {"action_needed": "healthy"}
+            add_archive_health(report, "gs://example/archive", now)
+            self.assertEqual(report["action_needed"], expected)
+        store.return_value.read.return_value["checked_at"] = "2026-12-25T00:00:00+00:00"
+        report = {"action_needed": "gold_empty"}
+        add_archive_health(report, "gs://example/archive", now)
+        self.assertEqual(report["action_needed"], "gold_empty")
+        self.assertEqual(report["archive_status"], "stale")
+        store.return_value.read.side_effect = RuntimeError()
+        report = {"action_needed": "healthy"}
+        add_archive_health(report, "gs://example/archive", now)
+        self.assertEqual(report["action_needed"], "archive_unknown")
+
     def test_determine_action_needed_healthy(self) -> None:
         now = datetime(2026, 4, 7, 12, 0, tzinfo=timezone.utc)
         latest_gold_ingested_at = datetime(2026, 4, 7, 4, 30, tzinfo=timezone.utc)

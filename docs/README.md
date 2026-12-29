@@ -32,6 +32,12 @@ an old plan is not mistaken for the current operating procedure.
 
 ## Status and Reference
 
+- [December 29 review corrections](history/review_20261229.md) covers the archive integrity and ingestion monitoring fixes.
+
+- [December 26 GDELT investigation and monitoring release](history/gdelt_volume_20261226.md) covers source counts, seasonality, monitoring and validation.
+
+- [December 26 Bronze retention recovery](history/incident_20261226.md) covers the cleanup transactions, audit SQL and application checks.
+
 - [October 3 safeguards release](release_safeguards_20261003.md): deployed pipeline-success gate, feed retention and stale-tab warning.
 
 - [Roadmap](roadmap.md): completed work and justified next steps.
