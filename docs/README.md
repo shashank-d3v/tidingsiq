@@ -32,6 +32,8 @@ an old plan is not mistaken for the current operating procedure.
 
 ## Status and Reference
 
+- [December 29 scheduled run audit](history/scheduled_runs_20261229.md) reconciles the archive, GDELT windows and public feeds.
+
 - [December 29 review corrections](history/review_20261229.md) covers the archive integrity and ingestion monitoring fixes.
 
 - [December 26 GDELT investigation and monitoring release](history/gdelt_volume_20261226.md) covers source counts, seasonality, monitoring and validation.

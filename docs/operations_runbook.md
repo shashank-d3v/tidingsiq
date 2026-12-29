@@ -366,9 +366,14 @@ traffic, and scaling before changing any setting:
 gcloud run services describe <APP_SERVICE_NAME> \
   --region=<REGION> --project=<GCP_PROJECT_ID> --format=json
 curl -I <APP_RUN_APP_URL>
-curl -fsS <APP_RUN_APP_URL>/healthz
+curl -fsS <APP_RUN_APP_URL>/ -o /dev/null
 curl -fsS <APP_RUN_APP_URL>/data/manifest.json
 ```
+
+Use the dashboard and manifest for public checks. The local nginx probe
+`/healthz` can return HTTP 404 at the Cloud Run edge as recorded in the
+[frontend rollout](engagement_rollout_20261002.md#legacy-client) and the
+[December scheduled audit](history/scheduled_runs_20261229.md).
 
 Expected configuration: direct `run.app` ingress, static-reader identity,
 request-based billing (`cpu-throttling=true`), min=0, max=2, and all traffic on the

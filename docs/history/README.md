@@ -6,6 +6,7 @@ statement. Use the [maintained guides](../README.md) for today's procedure.
 
 | Record | Why retained |
 |---|---|
+| [December 29 scheduled run audit](scheduled_runs_20261229.md) | Scheduled versus manual results, archive reconstruction, GDELT source checks and public feed parity |
 | [December 29 review corrections](review_20261229.md) | Four review fixes, parity tests, archive reconciliation and deployment evidence |
 | [December 26 GDELT monitoring](gdelt_volume_20261226.md) | Source comparison, seasonality, run attribution, rollout and validation |
 | [December 26 retention recovery](incident_20261226.md) | Bounded pruning, archive reconciliation, rollout and end-to-end evidence |
